@@ -7,7 +7,6 @@ use crate::error::ProviderError;
 use crate::models::TrackMetadata;
 
 /// Pure-Rust YouTube / YouTube Music InnerTube reverse-engineered provider.
-/// Uses the public InnerTube WEB_REMIX / ANDROID client endpoints without Python.
 #[derive(Clone)]
 pub struct YouTubeProvider {
     client: Client,
@@ -22,7 +21,6 @@ impl YouTubeProvider {
             .build()
             .unwrap_or_else(|_| Client::new());
 
-        // Standard public InnerTube web client key
         let api_key = std::env::var("YOUTUBE_INNERTUBE_KEY")
             .unwrap_or_else(|_| "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30".to_string());
 
@@ -58,19 +56,22 @@ impl YouTubeProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| ProviderError::NetworkError(format!("YouTube InnerTube search failed: {}", e)))?;
+            .map_err(|e| ProviderError::Network {
+                provider: "youtube".to_string(),
+                message: format!("YouTube InnerTube search failed: {}", e),
+            })?;
 
         if !resp.status().is_success() {
-            return Err(ProviderError::UpstreamError(format!(
-                "YouTube InnerTube returned HTTP {}",
-                resp.status()
-            )));
+            return Err(ProviderError::Network {
+                provider: "youtube".to_string(),
+                message: format!("YouTube InnerTube returned HTTP {}", resp.status()),
+            });
         }
 
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| ProviderError::ParseError(format!("YouTube JSON parse error: {}", e)))?;
+            .map_err(|e| ProviderError::Extraction(format!("YouTube JSON parse error: {}", e)))?;
 
         let mut results = Vec::new();
         self.extract_video_renderers(&body, &mut results, limit);
@@ -107,7 +108,10 @@ impl YouTubeProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| ProviderError::NetworkError(format!("YouTube player request failed: {}", e)))?;
+            .map_err(|e| ProviderError::Network {
+                provider: "youtube".to_string(),
+                message: format!("YouTube player request failed: {}", e),
+            })?;
 
         if !resp.status().is_success() {
             warn!("YouTube player returned HTTP {} for {}", resp.status(), video_id);
@@ -117,9 +121,9 @@ impl YouTubeProvider {
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| ProviderError::ParseError(format!("YouTube player JSON error: {}", e)))?;
+            .map_err(|e| ProviderError::Extraction(format!("YouTube player JSON error: {}", e)))?;
 
-        let details = match body.get("videoDetails") {
+        let details: &Value = match body.get("videoDetails") {
             Some(v) => v,
             None => return Ok(None),
         };
@@ -148,8 +152,7 @@ impl YouTubeProvider {
             .and_then(|u| u.as_str())
             .map(|s| s.to_string());
 
-        // Extract best direct audio adaptiveFormat URL if present (without signatureCipher)
-        let audio_url = body
+        let source_url = body
             .get("streamingData")
             .and_then(|s| s.get("adaptiveFormats"))
             .and_then(|f| f.as_array())
@@ -169,17 +172,21 @@ impl YouTubeProvider {
                     })
                     .max_by_key(|(bitrate, _)| *bitrate)
                     .map(|(_, url)| url)
-            });
+            })
+            .unwrap_or_default();
 
         Ok(Some(TrackMetadata {
+            provider: "youtube".to_string(),
+            provider_song_id: video_id.to_string(),
             track_id: format!("yt_{}", video_id),
             title,
             artist,
             album: None,
             duration,
+            language: None,
             thumbnail,
-            audio_url,
-            provider: "youtube".to_string(),
+            source_url,
+            audio_format: "m4a".to_string(),
         }))
     }
 
@@ -226,14 +233,17 @@ impl YouTubeProvider {
                             .map(|s| s.to_string());
 
                         out.push(TrackMetadata {
+                            provider: "youtube".to_string(),
+                            provider_song_id: video_id.to_string(),
                             track_id: format!("yt_{}", video_id),
                             title,
                             artist,
                             album: None,
                             duration: 0,
+                            language: None,
                             thumbnail,
-                            audio_url: None,
-                            provider: "youtube".to_string(),
+                            source_url: String::new(),
+                            audio_format: "m4a".to_string(),
                         });
                     }
                 }
