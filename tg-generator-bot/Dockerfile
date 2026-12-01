@@ -1,14 +1,11 @@
-FROM python:3.11-slim
-
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
-
+FROM golang:1.22-alpine AS builder
 WORKDIR /app
+COPY go.mod ./
+COPY main.go ./
+RUN go build -o tg-bot .
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -U pip && \
-    pip install --no-cache-dir -r requirements.txt
-
-COPY . .
-
-CMD ["python", "bot.py"]
+FROM alpine:latest
+RUN apk add --no-cache ca-certificates
+WORKDIR /app
+COPY --from=builder /app/tg-bot /usr/local/bin/tg-bot
+CMD ["tg-bot"]

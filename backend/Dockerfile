@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for Kiwi Music API (Rust + C++ RE, Zero Python)
-FROM rust:1.83-slim-bookworm AS rust-builder
+FROM rust:latest AS rust-builder
 WORKDIR /build
 COPY rust-streamer/ ./rust-streamer/
 WORKDIR /build/rust-streamer

@@ -1,5 +1,5 @@
 # Root Dockerfile for Kiwi Music API (Rust + C++ RE, Zero Python)
-FROM rust:1.83-slim-bookworm AS rust-builder
+FROM rust:latest AS rust-builder
 WORKDIR /usr/src/rust-streamer
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY backend/rust-streamer/Cargo.toml backend/rust-streamer/Cargo.lock ./
