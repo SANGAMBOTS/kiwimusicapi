@@ -1,57 +1,30 @@
-# Multi-stage Dockerfile for Kiwi Music API (Rust Streamer + Python FastAPI)
-
-# -------------------------------------------------------------
-# Stage 1: Build high-performance Rust streaming engine
-# -------------------------------------------------------------
-FROM rust:latest AS rust-builder
-
+# Root Dockerfile for Kiwi Music API (Rust + C++ RE, Zero Python)
+FROM rust:1.83-slim-bookworm AS rust-builder
 WORKDIR /usr/src/rust-streamer
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config \
-    libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY backend/rust-streamer/Cargo.toml backend/rust-streamer/Cargo.lock ./
 COPY backend/rust-streamer/src ./src
-
 RUN cargo build --release --locked --bin rust-streamer
 
-# -------------------------------------------------------------
-# Stage 2: Final lightweight runtime container
-# -------------------------------------------------------------
-FROM python:3.11-slim
+FROM debian:bookworm-slim AS cpp-builder
+RUN apt-get update && apt-get install -y --no-install-recommends g++ cmake make && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY backend/cpp-re/ ./cpp-re/
+RUN cmake -S cpp-re -B cpp-re/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp-re/build
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PORT=8000 \
-    RUST_MEDIA_PORT=8088 \
-    RUST_MEDIA_ENGINE_URL=http://127.0.0.1:8088
-
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl ffmpeg ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    ffmpeg \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install compiled Rust binary
 COPY --from=rust-builder /usr/src/rust-streamer/target/release/rust-streamer /usr/local/bin/rust-streamer
-RUN chmod +x /usr/local/bin/rust-streamer
+COPY --from=cpp-builder /build/cpp-re/build/libkiwi_re.so /usr/local/lib/libkiwi_re.so
+COPY --from=cpp-builder /build/cpp-re/build/kiwi_re_cli /usr/local/bin/kiwi_re_cli
+RUN chmod +x /usr/local/bin/rust-streamer && ldconfig
 
-# Install Python requirements
-COPY backend/requirements.txt .
-RUN pip install --no-cache-dir -U pip && \
-    pip install --no-cache-dir -r requirements.txt
-
-# Copy backend application source
-COPY backend/ .
+COPY backend/start.sh ./start.sh
 RUN chmod +x start.sh
 
-EXPOSE 8000
-
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -f http://localhost:${PORT:-8000}/v1/health || exit 1
+ENV RUST_MEDIA_PORT=8088
+EXPOSE 8088
 
 CMD ["./start.sh"]
