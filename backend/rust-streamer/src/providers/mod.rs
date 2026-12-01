@@ -1,4 +1,6 @@
 pub mod jiosaavn;
+pub mod spotify;
+pub mod youtube;
 pub mod ytdlp;
 
 use std::sync::Arc;
@@ -9,11 +11,15 @@ use crate::error::ProviderError;
 use crate::models::TrackMetadata;
 use crate::security::SecurityValidator;
 use jiosaavn::JioSaavnProvider;
+use spotify::SpotifyProvider;
+use youtube::YouTubeProvider;
 use ytdlp::YtDlpProvider;
 
 #[derive(Clone)]
 pub struct ProviderManager {
     jiosaavn: Arc<JioSaavnProvider>,
+    youtube: Arc<YouTubeProvider>,
+    spotify: Arc<SpotifyProvider>,
     ytdlp: Arc<YtDlpProvider>,
     security: Arc<SecurityValidator>,
     provider_order: Vec<String>,
@@ -27,6 +33,9 @@ impl ProviderManager {
             config.match_threshold,
         ));
 
+        let youtube = Arc::new(YouTubeProvider::new(config.jiosaavn_timeout_secs));
+        let spotify = Arc::new(SpotifyProvider::new(config.jiosaavn_timeout_secs));
+
         let ytdlp = Arc::new(YtDlpProvider::new(
             config.ytdlp_executable.clone(),
             config.ytdlp_timeout_secs,
@@ -37,6 +46,8 @@ impl ProviderManager {
 
         Self {
             jiosaavn,
+            youtube,
+            spotify,
             ytdlp,
             security,
             provider_order: config.provider_order.clone(),
@@ -55,14 +66,19 @@ impl ProviderManager {
         &self.security
     }
 
-    /// Search across eligible providers.
+    /// Search across eligible providers (JioSaavn primary, YouTube InnerTube fallback).
     pub async fn search(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<Vec<TrackMetadata>, ProviderError> {
-        // Search primary provider (JioSaavn)
-        self.jiosaavn.search(query, limit).await
+        let mut combined = self.jiosaavn.search(query, limit).await.unwrap_or_default();
+        if combined.len() < limit {
+            if let Ok(yt_results) = self.youtube.search(query, limit - combined.len()).await {
+                combined.extend(yt_results);
+            }
+        }
+        Ok(combined)
     }
 
     /// Resolve track metadata and authorized audio stream URL using fallback orchestration.
