@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -235,6 +236,52 @@ func getActiveKey(ctx context.Context, col *mongo.Collection, userID int64) (*AP
 	return &doc, nil
 }
 
+func handleSpeed(client *http.Client, cfg Config, chatID int64) {
+	// 1. Measure /health latency
+	healthStart := time.Now()
+	resp, err := client.Get(cfg.BackendURL + "/health")
+	healthLatency := time.Since(healthStart)
+
+	healthStatus := "🔴 Offline"
+	httpCode := 0
+	if err == nil {
+		httpCode = resp.StatusCode
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if httpCode >= 200 && httpCode < 300 {
+			healthStatus = "🟢 Operational"
+		} else {
+			healthStatus = fmt.Sprintf("🟡 Degraded (HTTP %d)", httpCode)
+		}
+	}
+
+	// 2. Measure stream / download throughput
+	streamStart := time.Now()
+	streamResp, streamErr := client.Get(cfg.BackendURL + "/health")
+	var bytesRead int64
+	if streamErr == nil {
+		bytesRead, _ = io.Copy(io.Discard, streamResp.Body)
+		streamResp.Body.Close()
+	}
+	streamDur := time.Since(streamStart)
+	mbps := 0.0
+	if streamDur.Seconds() > 0 && bytesRead > 0 {
+		mbps = (float64(bytesRead) * 8.0) / (streamDur.Seconds() * 1_000_000.0)
+	}
+
+	msg := fmt.Sprintf(
+		"⚡ *Kiwi Music API Speed & Health*\n\n"+
+			"• *Backend:* `%s`\n"+
+			"• *Health:* %s (HTTP `%d`)\n"+
+			"• *Ping Latency:* `%d ms`\n"+
+			"• *Stream Response:* `%d ms` (`%.3f Mbps`)",
+		cfg.BackendURL, healthStatus, httpCode,
+		healthLatency.Milliseconds(),
+		streamDur.Milliseconds(), mbps,
+	)
+	sendMessage(client, cfg.BotToken, chatID, msg, nil)
+}
+
 func handleCallback(client *http.Client, cfg Config, col *mongo.Collection, cb *CallbackQuery) {
 	answerCallback(client, cfg.BotToken, cb.ID)
 	if cb.Message == nil {
@@ -415,6 +462,8 @@ func main() {
 
 			if strings.HasPrefix(text, "/start") || strings.HasPrefix(text, "/menu") {
 				sendMessage(client, cfg.BotToken, chatID, welcomeText(), &menu)
+			} else if strings.HasPrefix(text, "/speed") {
+				handleSpeed(client, cfg, chatID)
 			}
 		}
 	}
