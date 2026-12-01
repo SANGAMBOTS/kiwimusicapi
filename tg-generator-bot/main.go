@@ -2,22 +2,42 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
+const DefaultQuota int64 = 9999999999
+
 type Config struct {
-	BotToken       string
-	BackendURL     string
-	InternalSecret string
-	OwnerID        int64
+	BotToken   string
+	BackendURL string
+	MongoURI   string
+	MongoDB    string
+	OwnerID    int64
+}
+
+type APIKeyDoc struct {
+	APIKey         string    `bson:"api_key"`
+	TelegramUserID int64     `bson:"telegram_user_id"`
+	Username       string    `bson:"username"`
+	QuotaLimit     int64     `bson:"quota_limit"`
+	Used           int64     `bson:"used"`
+	Active         bool      `bson:"active"`
+	CreatedAt      time.Time `bson:"created_at"`
+	RevokedAt      *time.Time `bson:"revoked_at,omitempty"`
 }
 
 type Update struct {
@@ -82,13 +102,28 @@ func loadConfig() Config {
 	if backend == "" {
 		backend = "http://localhost:8088"
 	}
+	mongoURI := firstEnv("MONGO_URI", "MONGODB_URI", "DATABASE_URL")
+	if mongoURI == "" {
+		log.Fatal("MONGO_URI / MONGODB_URI is required")
+	}
+	mongoDB := firstEnv("MONGO_DB", "MONGODB_DB")
+	if mongoDB == "" {
+		mongoDB = "kiwi_music"
+	}
 	ownerID, _ := strconv.ParseInt(firstEnv("OWNER_ID", "ADMIN_ID"), 10, 64)
 	return Config{
-		BotToken:       token,
-		BackendURL:     strings.TrimRight(backend, "/"),
-		InternalSecret: firstEnv("INTERNAL_API_SECRET", "INTERNAL_SECRET"),
-		OwnerID:        ownerID,
+		BotToken:   token,
+		BackendURL: strings.TrimRight(backend, "/"),
+		MongoURI:   mongoURI,
+		MongoDB:    mongoDB,
+		OwnerID:    ownerID,
 	}
+}
+
+func generateRandomKey() string {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	return "kiwi_" + hex.EncodeToString(b)
 }
 
 func mainMenuKeyboard() InlineKeyboardMarkup {
@@ -119,6 +154,19 @@ func backKeyboard() InlineKeyboardMarkup {
 	}
 }
 
+func revokeAndBackKeyboard() InlineKeyboardMarkup {
+	return InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineButton{
+			{
+				{Text: "🗑 Revoke Old API Key", CallbackData: "revoke_key"},
+			},
+			{
+				{Text: "🔙 Back to Menu", CallbackData: "back_menu"},
+			},
+		},
+	}
+}
+
 func welcomeText() string {
 	return "✨ *Welcome to Kiwi Music API Key Manager!*\n\n" +
 		"*Kiwi Music API* is a centralized, high-speed music infrastructure service providing:\n" +
@@ -127,8 +175,9 @@ func welcomeText() string {
 		"• 🎧 High-speed streaming & direct download links\n" +
 		"• 🤖 Multi-bot & client support (Rust, Go & C++)\n\n" +
 		"*API Key Policy:*\n" +
-		"Each API key receives *200 lifetime successful requests*.\n" +
-		"Failed requests do _not_ consume quota.\n\n" +
+		"• *1 active API key* per user\n" +
+		"• *9,999,999,999* requests per API key\n" +
+		"• To generate a new key, revoke your old key first\n\n" +
 		"Select an option below to get started:"
 }
 
@@ -174,38 +223,30 @@ func answerCallback(client *http.Client, token, cbID string) {
 	})
 }
 
-func callBackend(client *http.Client, cfg Config, method, path string, body map[string]any) (int, []byte, error) {
-	url := cfg.BackendURL + path
-	var reader io.Reader
-	if body != nil {
-		b, _ := json.Marshal(body)
-		reader = bytes.NewReader(b)
+func getActiveKey(ctx context.Context, col *mongo.Collection, userID int64) (*APIKeyDoc, error) {
+	var doc APIKeyDoc
+	err := col.FindOne(ctx, bson.M{"telegram_user_id": userID, "active": true}).Decode(&doc)
+	if err == mongo.ErrNoDocuments {
+		return nil, nil
 	}
-	req, err := http.NewRequest(method, url, reader)
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if cfg.InternalSecret != "" {
-		req.Header.Set("X-Internal-Secret", cfg.InternalSecret)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, data, nil
+	return &doc, nil
 }
 
-func handleCallback(client *http.Client, cfg Config, cb *CallbackQuery) {
+func handleCallback(client *http.Client, cfg Config, col *mongo.Collection, cb *CallbackQuery) {
 	answerCallback(client, cfg.BotToken, cb.ID)
 	if cb.Message == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
 	chatID := cb.Message.Chat.ID
 	msgID := cb.Message.MessageID
 	back := backKeyboard()
+	revBack := revokeAndBackKeyboard()
 	menu := mainMenuKeyboard()
 
 	switch cb.Data {
@@ -213,44 +254,82 @@ func handleCallback(client *http.Client, cfg Config, cb *CallbackQuery) {
 		editMessage(client, cfg.BotToken, chatID, msgID, welcomeText(), &menu)
 
 	case "gen_key":
-		status, data, err := callBackend(client, cfg, http.MethodPost, "/internal/api-keys/generate", map[string]any{
-			"telegram_user_id": cb.From.ID,
-			"username":         cb.From.Username,
-		})
-		if err != nil || status >= 300 {
-			editMessage(client, cfg.BotToken, chatID, msgID,
-				fmt.Sprintf("❌ *Failed to generate API key*\n`%v` (HTTP %d)", err, status), &back)
+		existing, err := getActiveKey(ctx, col, cb.From.ID)
+		if err != nil {
+			editMessage(client, cfg.BotToken, chatID, msgID, fmt.Sprintf("❌ Database error: `%v`", err), &back)
 			return
 		}
-		var res map[string]any
-		_ = json.Unmarshal(data, &res)
-		if key, ok := res["api_key"].(string); ok {
+		if existing != nil {
 			editMessage(client, cfg.BotToken, chatID, msgID,
-				fmt.Sprintf("🔑 *Your API Key:*\n`%s`\n\nKeep it secret! Each key has *200 lifetime requests*.", key), &back)
-		} else {
-			editMessage(client, cfg.BotToken, chatID, msgID,
-				fmt.Sprintf("🔑 *API Response:*\n```json\n%s\n```", string(data)), &back)
+				"⚠️ *You already have an active API key!*\n\n"+
+					"Only *1 active key* is allowed per user.\n"+
+					"Revoke your old key first to generate a new one.\n\n"+
+					fmt.Sprintf("Current Key: `%s`", existing.APIKey), &revBack)
+			return
 		}
+
+		doc := APIKeyDoc{
+			APIKey:         generateRandomKey(),
+			TelegramUserID: cb.From.ID,
+			Username:       cb.From.Username,
+			QuotaLimit:     DefaultQuota,
+			Used:           0,
+			Active:         true,
+			CreatedAt:      time.Now().UTC(),
+		}
+		if _, err := col.InsertOne(ctx, doc); err != nil {
+			editMessage(client, cfg.BotToken, chatID, msgID, fmt.Sprintf("❌ Failed to save key: `%v`", err), &back)
+			return
+		}
+		editMessage(client, cfg.BotToken, chatID, msgID,
+			fmt.Sprintf("🔑 *Your New API Key:*\n`%s`\n\n• Quota: *9,999,999,999* requests\n• Limit: *1 active key* per user", doc.APIKey), &revBack)
 
 	case "my_keys":
-		status, data, err := callBackend(client, cfg, http.MethodGet, fmt.Sprintf("/internal/api-keys/user/%d", cb.From.ID), nil)
-		if err != nil || status >= 300 {
+		existing, err := getActiveKey(ctx, col, cb.From.ID)
+		if err != nil {
+			editMessage(client, cfg.BotToken, chatID, msgID, fmt.Sprintf("❌ Database error: `%v`", err), &back)
+			return
+		}
+		if existing == nil {
 			editMessage(client, cfg.BotToken, chatID, msgID,
-				fmt.Sprintf("📋 *My API Keys*\nCould not fetch keys (HTTP %d).", status), &back)
+				"📋 *My API Keys*\n\nYou have no active API key. Click *Generate API Key* from the menu.", &back)
 			return
 		}
 		editMessage(client, cfg.BotToken, chatID, msgID,
-			fmt.Sprintf("📋 *My API Keys:*\n```json\n%s\n```", string(data)), &back)
+			fmt.Sprintf("📋 *Active API Key:*\n`%s`\n\n• Created: `%s`\n• Quota: `%d / %d`",
+				existing.APIKey, existing.CreatedAt.Format("2006-01-02 15:04 UTC"), existing.Used, existing.QuotaLimit), &revBack)
+
+	case "revoke_key":
+		now := time.Now().UTC()
+		res, err := col.UpdateMany(ctx,
+			bson.M{"telegram_user_id": cb.From.ID, "active": true},
+			bson.M{"$set": bson.M{"active": false, "revoked_at": now}},
+		)
+		if err != nil {
+			editMessage(client, cfg.BotToken, chatID, msgID, fmt.Sprintf("❌ Revoke failed: `%v`", err), &back)
+			return
+		}
+		if res.ModifiedCount == 0 {
+			editMessage(client, cfg.BotToken, chatID, msgID, "ℹ️ No active API key found to revoke.", &back)
+			return
+		}
+		editMessage(client, cfg.BotToken, chatID, msgID,
+			"🗑 *Old API Key Revoked!*\n\nYou can now generate a new API key from the menu.", &back)
 
 	case "api_usage":
-		status, data, err := callBackend(client, cfg, http.MethodGet, fmt.Sprintf("/internal/api-keys/usage/%d", cb.From.ID), nil)
-		if err != nil || status >= 300 {
-			editMessage(client, cfg.BotToken, chatID, msgID,
-				fmt.Sprintf("📊 *API Usage*\nCould not fetch usage (HTTP %d).", status), &back)
+		existing, err := getActiveKey(ctx, col, cb.From.ID)
+		if err != nil {
+			editMessage(client, cfg.BotToken, chatID, msgID, fmt.Sprintf("❌ Database error: `%v`", err), &back)
 			return
 		}
+		if existing == nil {
+			editMessage(client, cfg.BotToken, chatID, msgID, "📊 *API Usage*\n\nNo active API key.", &back)
+			return
+		}
+		remaining := existing.QuotaLimit - existing.Used
 		editMessage(client, cfg.BotToken, chatID, msgID,
-			fmt.Sprintf("📊 *API Usage:*\n```json\n%s\n```", string(data)), &back)
+			fmt.Sprintf("📊 *API Usage:*\n\n• Key: `%s`\n• Used: `%d`\n• Remaining: `%d`\n• Limit: `%d`",
+				existing.APIKey, existing.Used, remaining, existing.QuotaLimit), &back)
 
 	case "docs":
 		docsText := "📖 *Kiwi Music API Documentation*\n\n" +
@@ -264,19 +343,36 @@ func handleCallback(client *http.Client, cfg Config, cb *CallbackQuery) {
 		editMessage(client, cfg.BotToken, chatID, msgID, docsText, &back)
 
 	case "api_status":
-		status, _, err := callBackend(client, cfg, http.MethodGet, "/health", nil)
-		if err != nil || status >= 300 {
+		resp, err := client.Get(cfg.BackendURL + "/health")
+		if err != nil || resp.StatusCode >= 300 {
+			if resp != nil {
+				resp.Body.Close()
+			}
 			editMessage(client, cfg.BotToken, chatID, msgID,
 				fmt.Sprintf("🔴 *API Status: Offline / Degraded*\nBackend: `%s`\nError: `%v`", cfg.BackendURL, err), &back)
 			return
 		}
+		resp.Body.Close()
 		editMessage(client, cfg.BotToken, chatID, msgID,
-			fmt.Sprintf("🟢 *API Status: Operational*\nBackend: `%s`\nHTTP: `%d OK`", cfg.BackendURL, status), &back)
+			fmt.Sprintf("🟢 *API Status: Operational*\nBackend: `%s`\nHTTP: `%d OK`", cfg.BackendURL, resp.StatusCode), &back)
 	}
 }
 
 func main() {
 	cfg := loadConfig()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	mongoClient, err := mongo.Connect(ctx, options.Client().ApplyURI(cfg.MongoURI))
+	if err != nil {
+		log.Fatalf("MongoDB connect error: %v", err)
+	}
+	if err := mongoClient.Ping(ctx, nil); err != nil {
+		log.Fatalf("MongoDB ping error: %v", err)
+	}
+	col := mongoClient.Database(cfg.MongoDB).Collection("api_keys")
+	log.Printf("Connected to MongoDB (%s.api_keys)", cfg.MongoDB)
+
 	client := &http.Client{Timeout: 35 * time.Second}
 	var offset int64 = 0
 
@@ -306,7 +402,7 @@ func main() {
 				offset = u.UpdateID + 1
 			}
 			if u.CallbackQuery != nil {
-				handleCallback(client, cfg, u.CallbackQuery)
+				handleCallback(client, cfg, col, u.CallbackQuery)
 				continue
 			}
 			if u.Message == nil || u.Message.Text == "" {
