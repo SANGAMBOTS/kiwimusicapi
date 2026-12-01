@@ -100,7 +100,7 @@ func loadConfig() Config {
 	}
 	backend := firstEnv("BACKEND_URL", "API_BASE_URL", "BACKEND_BASE_URL")
 	if backend == "" {
-		backend = "http://localhost:8088"
+		backend = "https://kiwiapi.up.railway.app"
 	}
 	mongoURI := firstEnv("MONGO_URI", "MONGODB_URI", "DATABASE_URL")
 	if mongoURI == "" {

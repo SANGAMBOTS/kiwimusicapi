@@ -29,7 +29,7 @@ pub async fn start_server(
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let router = build_router(state);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
     info!("Starting Kiwi Rust Streaming Engine on http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
