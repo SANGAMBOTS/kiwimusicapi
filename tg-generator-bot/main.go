@@ -46,19 +46,28 @@ type GetUpdatesResponse struct {
 	Result []Update `json:"result"`
 }
 
-func loadConfig() Config {
-	token := os.Getenv("TELEGRAM_BOT_TOKEN")
-	if token == "" {
-		log.Fatal("TELEGRAM_BOT_TOKEN is required")
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
 	}
-	backend := os.Getenv("BACKEND_URL")
+	return ""
+}
+
+func loadConfig() Config {
+	token := firstEnv("TELEGRAM_BOT_TOKEN", "BOT_TOKEN", "TG_BOT_TOKEN")
+	if token == "" {
+		log.Fatal("BOT_TOKEN / TELEGRAM_BOT_TOKEN is required")
+	}
+	backend := firstEnv("BACKEND_URL", "API_BASE_URL", "BACKEND_BASE_URL")
 	if backend == "" {
 		backend = "http://localhost:8088"
 	}
 	return Config{
 		BotToken:       token,
 		BackendURL:     strings.TrimRight(backend, "/"),
-		InternalSecret: os.Getenv("INTERNAL_API_SECRET"),
+		InternalSecret: firstEnv("INTERNAL_API_SECRET", "INTERNAL_SECRET"),
 	}
 }
 
