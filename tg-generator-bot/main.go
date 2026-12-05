@@ -420,6 +420,27 @@ func main() {
 	col := mongoClient.Database(cfg.MongoDB).Collection("api_keys")
 	log.Printf("Connected to MongoDB (%s.api_keys)", cfg.MongoDB)
 
+	// Start lightweight HTTP healthcheck server for Railway
+	go func() {
+		port := firstEnv("PORT")
+		if port == "" {
+			port = "8080"
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","service":"kiwi-tg-bot"}`))
+		})
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		})
+		log.Printf("Healthcheck server listening on :%s", port)
+		if err := http.ListenAndServe(":"+port, mux); err != nil {
+			log.Printf("Healthcheck server error: %v", err)
+		}
+	}()
+
 	client := &http.Client{Timeout: 35 * time.Second}
 	var offset int64 = 0
 
