@@ -19,6 +19,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn(require_internal_auth));
 
     Router::new()
+        .route("/", get(health_handler))
         .route("/health", get(health_handler))
         .merge(internal_routes)
         .with_state(state)
