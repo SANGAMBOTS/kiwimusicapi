@@ -2,6 +2,7 @@ use crate::error::ProviderError;
 use std::net::{IpAddr, Ipv4Addr};
 use url::Url;
 
+#[derive(Clone)]
 pub struct SecurityValidator {
     allowed_hosts: Vec<String>,
 }

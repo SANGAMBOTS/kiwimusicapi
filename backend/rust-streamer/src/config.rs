@@ -15,7 +15,7 @@ pub struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            provider_order: vec!["jiosaavn".to_string(), "ytdlp".to_string()],
+            provider_order: vec!["jiosaavn".to_string(), "race".to_string(), "ytdlp".to_string()],
             jiosaavn_base_url: None,
             jiosaavn_timeout_secs: 15,
             ytdlp_executable: detect_ytdlp_executable(),

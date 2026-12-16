@@ -1,10 +1,15 @@
 pub mod jiosaavn;
 pub mod spotify;
+pub mod y2jar;
 pub mod youtube;
 pub mod ytdlp;
+pub mod ytultra;
 
+use reqwest::Client;
 use std::sync::Arc;
-use tracing::{info, warn};
+use std::time::Duration;
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
 
 use crate::config::ProviderConfig;
 use crate::error::ProviderError;
@@ -12,14 +17,72 @@ use crate::models::TrackMetadata;
 use crate::security::SecurityValidator;
 use jiosaavn::JioSaavnProvider;
 use spotify::SpotifyProvider;
+use y2jar::Y2JarProvider;
 use youtube::YouTubeProvider;
 use ytdlp::YtDlpProvider;
+use ytultra::YtUltraProvider;
+
+const SHARED_RACE_WAIT_SECS: u64 = 15;
+
+/// Validate a candidate media URL by checking HTTP 200/206, non-text/HTML/JSON
+/// Content-Type, and reading a small initial chunk before accepting a race winner.
+/// Never logs signed query strings.
+pub async fn probe_media_url(client: &Client, provider: &str, media_url: &str) -> bool {
+    let resp = match client
+        .get(media_url)
+        .header("Accept", "*/*")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            debug!("{} media probe request error: {}", provider, e);
+            return false;
+        }
+    };
+
+    let status = resp.status();
+    if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        debug!("{} media probe rejected HTTP {}", provider, status);
+        return false;
+    }
+
+    if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        let lower = ct.to_ascii_lowercase();
+        if lower.starts_with("text/")
+            || lower.contains("html")
+            || lower.contains("json")
+            || lower.contains("xml")
+        {
+            debug!("{} media probe rejected Content-Type '{}'", provider, ct);
+            return false;
+        }
+    }
+
+    let mut resp = resp;
+    match resp.chunk().await {
+        Ok(Some(chunk)) if !chunk.is_empty() => {
+            let trimmed = chunk.iter().copied().skip_while(|b| b.is_ascii_whitespace()).take(16).collect::<Vec<u8>>();
+            if trimmed.starts_with(b"<html") || trimmed.starts_with(b"<!DOCTYPE") || trimmed.starts_with(b"{") {
+                debug!("{} media probe rejected HTML/JSON payload bytes", provider);
+                return false;
+            }
+            true
+        }
+        _ => {
+            debug!("{} media probe received empty first chunk", provider);
+            false
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ProviderManager {
     jiosaavn: Arc<JioSaavnProvider>,
     youtube: Arc<YouTubeProvider>,
     spotify: Arc<SpotifyProvider>,
+    ytultra: Arc<YtUltraProvider>,
+    y2jar: Arc<Y2JarProvider>,
     ytdlp: Arc<YtDlpProvider>,
     security: Arc<SecurityValidator>,
     provider_order: Vec<String>,
@@ -35,6 +98,8 @@ impl ProviderManager {
 
         let youtube = Arc::new(YouTubeProvider::new(config.jiosaavn_timeout_secs));
         let spotify = Arc::new(SpotifyProvider::new(config.jiosaavn_timeout_secs));
+        let ytultra = Arc::new(YtUltraProvider::new());
+        let y2jar = Arc::new(Y2JarProvider::new());
 
         let ytdlp = Arc::new(YtDlpProvider::new(
             config.ytdlp_executable.clone(),
@@ -48,6 +113,8 @@ impl ProviderManager {
             jiosaavn,
             youtube,
             spotify,
+            ytultra,
+            y2jar,
             ytdlp,
             security,
             provider_order: config.provider_order.clone(),
@@ -81,6 +148,72 @@ impl ProviderManager {
         Ok(combined)
     }
 
+    /// Tier 3 parallel provider race: concurrently run YTUltra, Y2Jar, and YouTube InnerTube.
+    /// First provider with validated media headers + first chunk wins; losing workers are aborted.
+    async fn race_youtube_providers(&self, track_id: &str) -> Option<TrackMetadata> {
+        let mut set: JoinSet<Option<TrackMetadata>> = JoinSet::new();
+
+        {
+            let ytultra = self.ytultra.clone();
+            let sec = (*self.security).clone();
+            let tid = track_id.to_string();
+            set.spawn(async move {
+                ytultra.get_track(&tid, &sec).await.ok().flatten()
+            });
+        }
+
+        {
+            let y2jar = self.y2jar.clone();
+            let sec = (*self.security).clone();
+            let tid = track_id.to_string();
+            set.spawn(async move {
+                y2jar.get_track(&tid, &sec).await.ok().flatten()
+            });
+        }
+
+        {
+            let youtube = self.youtube.clone();
+            let sec = (*self.security).clone();
+            let tid = track_id.to_string();
+            set.spawn(async move {
+                let track = youtube.get_track(&tid).await.ok().flatten()?;
+                if track.source_url.is_empty() || sec.validate_url(&track.source_url).is_err() {
+                    return None;
+                }
+                Some(track)
+            });
+        }
+
+        let race_future = async {
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some(track)) = res {
+                    set.abort_all();
+                    return Some(track);
+                }
+            }
+            None
+        };
+
+        match tokio::time::timeout(Duration::from_secs(SHARED_RACE_WAIT_SECS), race_future).await {
+            Ok(Some(winner)) => {
+                info!(
+                    "Parallel provider race won by '{}' for '{}'",
+                    winner.provider, track_id
+                );
+                Some(winner)
+            }
+            Ok(None) => {
+                info!("Parallel provider race exhausted with no winner for '{}'", track_id);
+                None
+            }
+            Err(_) => {
+                warn!("Parallel provider race timed out after {}s for '{}'", SHARED_RACE_WAIT_SECS, track_id);
+                set.abort_all();
+                None
+            }
+        }
+    }
+
     /// Resolve track metadata and authorized audio stream URL using fallback orchestration.
     pub async fn resolve(&self, track_id: &str) -> Result<TrackMetadata, ProviderError> {
         let mut errors = Vec::new();
@@ -94,7 +227,6 @@ impl ProviderManager {
                     );
                     match self.jiosaavn.get_track(track_id).await {
                         Ok(Some(track)) => {
-                            // Validate source URL security
                             if let Err(sec_err) = self.security.validate_url(&track.source_url) {
                                 warn!(
                                     "JioSaavn resolved URL rejected by security validator: {}",
@@ -122,6 +254,25 @@ impl ProviderManager {
                         }
                     }
                 }
+                "race" => {
+                    info!("Starting Tier-3 parallel provider race (ytultra + y2jar + youtube) for '{}'...", track_id);
+                    if let Some(track) = self.race_youtube_providers(track_id).await {
+                        return Ok(track);
+                    }
+                    errors.push("race(ytultra,y2jar,youtube): no valid media stream".to_string());
+                }
+                "ytultra" => {
+                    if let Ok(Some(track)) = self.ytultra.get_track(track_id, &self.security).await {
+                        return Ok(track);
+                    }
+                    errors.push("ytultra: no valid media stream".to_string());
+                }
+                "y2jar" => {
+                    if let Ok(Some(track)) = self.y2jar.get_track(track_id, &self.security).await {
+                        return Ok(track);
+                    }
+                    errors.push("y2jar: no valid media stream".to_string());
+                }
                 "ytdlp" => {
                     info!(
                         "Attempting fallback resolution with provider 'ytdlp' for '{}'...",
@@ -129,7 +280,6 @@ impl ProviderManager {
                     );
                     match self.ytdlp.extract_info(track_id).await {
                         Ok(Some(track)) => {
-                            // Validate source URL security
                             if let Err(sec_err) = self.security.validate_url(&track.source_url) {
                                 warn!(
                                     "yt-dlp resolved URL rejected by security validator: {}",
