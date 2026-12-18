@@ -4,7 +4,8 @@ WORKDIR /usr/src/rust-streamer
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY backend/rust-streamer/Cargo.toml backend/rust-streamer/Cargo.lock ./
 COPY backend/rust-streamer/src ./src
-RUN cargo build --release --locked --bin rust-streamer
+# Keep the MongoDB driver build within the deployment builder's memory budget.
+RUN cargo build --config 'profile.release.package.mongodb.opt-level=1' --release --locked -j 2 --bin rust-streamer
 
 FROM debian:bookworm-slim AS cpp-builder
 RUN apt-get update && apt-get install -y --no-install-recommends g++ cmake make && rm -rf /var/lib/apt/lists/*
