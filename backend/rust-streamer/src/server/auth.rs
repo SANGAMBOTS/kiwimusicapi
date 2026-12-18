@@ -42,14 +42,43 @@ use tokio::{
 
 static KEYS: OnceCell<Collection<Document>> = OnceCell::const_new();
 
+fn first_env(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_owned())
+        .find(|v| !v.is_empty())
+}
+
+pub fn is_mongo_uri(uri: &str) -> bool {
+    uri.starts_with("mongodb://") || uri.starts_with("mongodb+srv://")
+}
+
+fn bot_uri() -> Option<String> {
+    first_env(&[
+        "MONGO_URI",
+        "MONGODB_URI",
+        "MONGO_URL",
+        "MONGODB_URL",
+        "MONGO_PUBLIC_URL",
+    ])
+    .or_else(|| first_env(&["DATABASE_URL"]).filter(|u| is_mongo_uri(u)))
+}
+
+pub fn bot_config_status() -> &'static str {
+    match bot_uri() {
+        None => "missing",
+        Some(u) if !is_mongo_uri(&u) => "invalid",
+        _ => "configured",
+    }
+}
+
 async fn bot_keys() -> Result<Collection<Document>, ()> {
-    let uri = std::env::var("MONGO_URI")
-        .or_else(|_| std::env::var("MONGODB_URI"))
-        .map_err(|_| ())?;
-    let name = std::env::var("MONGO_DB")
-        .or_else(|_| std::env::var("MONGODB_DB"))
-        .unwrap_or_else(|_| "kiwi_music".into());
-    let client = Client::with_uri_str(uri).await.map_err(|_| ())?;
+    let uri = bot_uri().ok_or(())?;
+    let name = first_env(&["MONGO_DB", "MONGODB_DB"]).unwrap_or_else(|| "kiwi_music".into());
+    let client = Client::with_uri_str(uri).await.map_err(|_| {
+        tracing::error!("Bot database client initialization failed");
+    })?;
     Ok(client.database(&name).collection("api_keys"))
 }
 
@@ -116,4 +145,11 @@ fn validates_bot_key_shape() {
     assert!(key_format(&format!("kiwi_{}", "ab".repeat(24))));
     assert!(!key_format("kiwi_"));
     assert!(!key_format(&format!("kiwi_{}", "xz".repeat(24))));
+}
+
+#[test]
+fn distinguishes_music_storage_from_bot_database() {
+    assert!(is_mongo_uri("mongodb+srv://cluster.example"));
+    assert!(is_mongo_uri("mongodb://localhost"));
+    assert!(!is_mongo_uri("postgres://localhost"));
 }

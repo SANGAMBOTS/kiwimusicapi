@@ -65,6 +65,7 @@ pub async fn health_handler() -> impl IntoResponse {
         "status": "healthy",
         "service": "kiwi-rust-streamer",
         "stream_auth": "bot-db",
+        "bot_config": super::auth::bot_config_status(),
         "version": env!("CARGO_PKG_VERSION")
     }))
 }

@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let db_manager = std::env::var("DATABASE_URL")
         .ok()
-        .filter(|u| !u.trim().is_empty())
+        .filter(|u| !u.trim().is_empty() && !server::auth::is_mongo_uri(u.trim()))
         .and_then(|u| PostgresManager::new(&u).ok());
 
     let coordinator = Arc::new(AcquisitionCoordinator::new(
