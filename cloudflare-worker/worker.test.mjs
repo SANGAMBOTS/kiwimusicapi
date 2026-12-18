@@ -39,4 +39,19 @@ saved = undefined
 globalThis.fetch = async () => new Response("<html>not a song</html>",{headers:{"Content-Type":"audio/mpeg"}})
 await check(valid,"BYPASS")
 assert.equal(saved,undefined)
-console.log("14 passed")
+const alt = "yt_dZ9jCtcC9NI"
+const request = new Request("https://music.kiwiapi.net/stream/yt_048Siwpv5ok", {headers:{"X-API-Key":valid}})
+globalThis.caches.default.match = async key => key.url.endsWith("/" + alt)
+  ? new Response("ID3abcdefghijk",{headers:{"Content-Type":"audio/mpeg"}}) : undefined
+for (const status of [403, 503, 502, 404]) {
+  globalThis.fetch = async () => new Response(null,{status,headers:{"X-Kiwi-Fallback":alt}})
+  const result = await worker.fetch(request.clone(),{}, {})
+  if (status === 502 || status === 404) {
+    assert.equal(result.headers.get("X-Kiwi-Cache"),"HIT")
+    assert.equal(result.headers.get("X-Kiwi-Fallback"),alt)
+    assert.equal(await result.text(),"ID3abcdefghijk")
+  } else {
+    assert.equal(result.status,status)
+  }
+}
+console.log("18 passed")

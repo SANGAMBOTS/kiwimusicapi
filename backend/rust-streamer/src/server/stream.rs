@@ -142,9 +142,34 @@ pub async fn stream_handler(
     Path(track_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let clean_track_id = track_id.trim();
-    let range_header = headers.get(header::RANGE).cloned();
+    let requested = track_id.trim();
+    let range = headers.get(header::RANGE).cloned();
+    let replacement = crate::providers::recordings::alternate(requested);
+    let mut original = play_track(&state, requested, range.clone(), replacement.is_none()).await;
+    if !matches!(original.status(), StatusCode::BAD_GATEWAY | StatusCode::NOT_FOUND) {
+        return original;
+    }
+    if let Some(id) = replacement {
+        let mut alternate = play_track(&state, &id, range, true).await;
+        if alternate.status().is_success() {
+            if let Ok(value) = HeaderValue::from_str(&id) {
+                alternate.headers_mut().insert("x-kiwi-fallback", value);
+            }
+            return alternate;
+        }
+        if let Ok(value) = HeaderValue::from_str(&id) {
+            original.headers_mut().insert("x-kiwi-fallback", value);
+        }
+    }
+    original
+}
 
+async fn play_track(
+    state: &AppState,
+    clean_track_id: &str,
+    range_header: Option<HeaderValue>,
+    retry: bool,
+) -> Response {
     // 0. High-speed In-Memory Stream Cache Check (< 1ms TTFB for subsequent Range requests / seeking)
     {
         let cached = state.stream_cache.read().await.get(clean_track_id).cloned();
@@ -196,14 +221,14 @@ pub async fn stream_handler(
             );
             match rx.recv().await {
                 Ok(res) => res,
-                Err(_) => resolve_stream_target(&state, clean_track_id).await,
+                Err(_) => resolve_stream_target(state, clean_track_id).await,
             }
         } else {
             let (tx, _rx) = broadcast::channel(64);
             inflight.insert(clean_track_id.to_string(), tx.clone());
             drop(inflight);
 
-            let res = resolve_stream_target(&state, clean_track_id).await;
+            let res = resolve_stream_target(state, clean_track_id).await;
 
             // Cache successfully resolved stream target
             if let Ok(ref entry) = res {
@@ -235,6 +260,28 @@ pub async fn stream_handler(
             {
                 Ok(resp) => resp,
                 Err(e) => {
+                    let mut cache = state.stream_cache.write().await;
+                    if cache.get(clean_track_id).is_some_and(|item| item.created_at == entry.created_at) {
+                        cache.remove(clean_track_id);
+                    }
+                    drop(cache);
+                    if retry {
+                        if let Some(track) = state.provider_manager.retry_video(clean_track_id, &entry.url).await {
+                            if let Ok(url) = validate_url_ssrf(&track.source_url) {
+                                if let Ok(response) = proxy_upstream_stream(
+                                    &state.http_client, url.as_str(), range_header.as_ref(), &track.audio_format,
+                                ).await {
+                                    if response.status().is_success() {
+                                        state.stream_cache.write().await.insert(clean_track_id.to_owned(), CachedStreamUrl {
+                                            url: url.to_string(), audio_format: track.audio_format,
+                                            created_at: std::time::Instant::now(),
+                                        });
+                                    }
+                                    return response;
+                                }
+                            }
+                        }
+                    }
                     error!(
                         "Stream: Upstream proxy failed for '{}': {}",
                         clean_track_id, e

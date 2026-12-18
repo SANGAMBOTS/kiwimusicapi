@@ -72,6 +72,18 @@ export default {
       }
     }
     const res = await fetch(new Request(request, {headers, redirect:"manual"}), {cache:"no-store"})
+    // The authenticated Rust handler alone selects a verified alternate.
+    // Reuse its edge copy without a second authorization or quota charge.
+    const alternate = res.headers.get("X-Kiwi-Fallback")
+    if (eligible && [404, 502].includes(res.status) && /^yt_[a-zA-Z0-9_-]{11}$/.test(alternate || "")) {
+      const altKey = new Request(url.origin + "/_kiwi_cache_v2/stream/" + alternate)
+      const backup = await caches.default.match(altKey)
+      if (backup && media(backup)) {
+        const result = reply(backup, "HIT")
+        result.headers.set("X-Kiwi-Fallback", alternate)
+        return result
+      }
+    }
     if (!eligible || res.status !== 200) return reply(res, "BYPASS")
     const mime = await verifiedMedia(res)
     if (!mime) return reply(res, "BYPASS")
@@ -80,7 +92,7 @@ export default {
     if (!media(normalized)) return reply(normalized, "BYPASS")
     const copy = normalized.clone()
     const saved = new Headers({"Cache-Control":"public, max-age=86400"})
-    for (const name of ["Content-Type","Content-Length","Content-Encoding","Accept-Ranges"]) {
+    for (const name of ["Content-Type","Content-Length","Content-Encoding","Accept-Ranges","X-Kiwi-Fallback"]) {
       if (copy.headers.has(name)) saved.set(name, copy.headers.get(name))
     }
     ctx.waitUntil(caches.default.put(key, new Response(copy.body, {headers:saved})))

@@ -1,4 +1,5 @@
 pub mod jiosaavn;
+pub(crate) mod recordings;
 pub mod spotify;
 pub mod y2jar;
 pub mod youtube;
@@ -145,13 +146,26 @@ impl ProviderManager {
         limit: usize,
     ) -> Result<Vec<TrackMetadata>, ProviderError> {
         let normalized = query.split_whitespace().collect::<Vec<_>>().join(" ");
+        let alias = recordings::lyric(&normalized);
+        if let Some(song) = alias {
+            if limit == 1 {
+                return Ok(vec![song.track()]);
+            }
+        }
         let key = (normalized.to_lowercase(), limit);
         let tracks = self.searches.optionally_get_with(key, async {
-            let tracks = search_with_fallback(
+            let mut tracks = search_with_fallback(
                 self.jiosaavn.search(&normalized, limit),
-                self.youtube.search(&normalized, limit),
+                self.youtube.search(&normalized, limit.max(5)),
                 limit,
+                |track| recordings::relevance(&normalized, track),
             ).await;
+            if let Some(song) = alias {
+                let official = song.track();
+                tracks.retain(|t| t.track_id != official.track_id && recordings::relevance(&normalized, t) >= 100);
+                tracks.insert(0, official);
+                tracks.truncate(limit);
+            }
             (!tracks.is_empty()).then_some(tracks)
         }).await;
         Ok(tracks.unwrap_or_default())
@@ -159,7 +173,17 @@ impl ProviderManager {
 
     /// Tier 3 parallel provider race: concurrently run YTUltra, Y2Jar, and YouTube InnerTube.
     /// First provider with validated media headers + first chunk wins; losing workers are aborted.
-    async fn race_youtube_providers(&self, track_id: &str) -> Option<TrackMetadata> {
+    pub(crate) async fn retry_video(&self, track_id: &str, failed_url: &str) -> Option<TrackMetadata> {
+        let id = track_id.strip_prefix("yt_").unwrap_or(track_id);
+        if id.len() != 11 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !self.provider_order.iter().any(|p| p == "race") {
+            return None;
+        }
+        tokio::time::timeout(Duration::from_secs(5),
+            self.race_youtube_providers(track_id, Some(failed_url))).await.ok().flatten()
+    }
+
+    async fn race_youtube_providers(&self, track_id: &str, failed_url: Option<&str>) -> Option<TrackMetadata> {
         let mut set: JoinSet<Option<TrackMetadata>> = JoinSet::new();
 
         {
@@ -200,6 +224,9 @@ impl ProviderManager {
         let race_future = async {
             while let Some(res) = set.join_next().await {
                 if let Ok(Some(track)) = res {
+                    if failed_url == Some(track.source_url.as_str()) {
+                        continue;
+                    }
                     set.abort_all();
                     return Some(track);
                 }
@@ -269,7 +296,7 @@ impl ProviderManager {
                 }
                 "race" => {
                     info!("Starting Tier-3 parallel provider race (ytultra + y2jar + youtube) for '{}'...", track_id);
-                    if let Some(track) = self.race_youtube_providers(track_id).await {
+                    if let Some(track) = self.race_youtube_providers(track_id, None).await {
                         return Ok(track);
                     }
                     errors.push("race(ytultra,y2jar,youtube): no valid media stream".to_string());
@@ -333,6 +360,7 @@ async fn search_with_fallback<T>(
     primary: impl std::future::Future<Output = Result<Vec<T>, ProviderError>>,
     fallback: impl std::future::Future<Output = Result<Vec<T>, ProviderError>>,
     limit: usize,
+    score: impl Fn(&T) -> usize,
 ) -> Vec<T> {
     use tokio::time::{timeout_at, Instant};
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -346,11 +374,12 @@ async fn search_with_fallback<T>(
         } => (res.unwrap_or_default(), false),
         _ = tokio::time::sleep_until(deadline) => return Vec::new(),
     };
-    if results.len() < limit {
+    let weak = !results.iter().any(|t| score(t) >= 100);
+    if results.len() < limit || weak {
         let until = if results.is_empty() {
             deadline
         } else {
-            deadline.min(Instant::now() + Duration::from_millis(450))
+            deadline.min(Instant::now() + Duration::from_millis(if weak { 1500 } else { 450 }))
         };
         let other = if primary_first {
             timeout_at(until, fallback).await
@@ -364,6 +393,7 @@ async fn search_with_fallback<T>(
             results.extend(extra);
         }
     }
+    results.sort_by_cached_key(|t| std::cmp::Reverse(score(t)));
     results.truncate(limit);
     results
 }
@@ -372,21 +402,27 @@ async fn search_with_fallback<T>(
 mod search_tests {
     use super::*;
     #[tokio::test]
+    async fn low_relevance_full_page_still_checks_fallback() {
+        let hits = search_with_fallback(async { Ok(vec![75]) }, async { Ok(vec![110]) }, 1, |n| *n).await;
+        assert_eq!(hits, vec![110]);
+    }
+
+    #[tokio::test]
     async fn full_primary_skips_fallback() {
-        let hits = search_with_fallback(async { Ok(vec![1]) }, async { panic!("unnecessary fallback") }, 1).await;
+        let hits = search_with_fallback(async { Ok(vec![1]) }, async { panic!("unnecessary fallback") }, 1, |_| 100).await;
         assert_eq!(hits, vec![1]);
     }
 
     #[tokio::test]
     async fn fills_missing_results_in_order() {
-        let hits = search_with_fallback(async { Ok(vec![1]) }, async { Ok(vec![2,3]) }, 2).await;
+        let hits = search_with_fallback(async { Ok(vec![1]) }, async { Ok(vec![2,3]) }, 2, |_| 100).await;
         assert_eq!(hits, vec![1,2]);
     }
 
     #[tokio::test]
     async fn stalled_primary_does_not_block_fallback() {
         let hits = tokio::time::timeout(Duration::from_secs(2),
-            search_with_fallback(std::future::pending(), async { Ok(vec![2]) }, 1)
+            search_with_fallback(std::future::pending(), async { Ok(vec![2]) }, 1, |_| 100)
         ).await.unwrap();
         assert_eq!(hits, vec![2]);
     }
