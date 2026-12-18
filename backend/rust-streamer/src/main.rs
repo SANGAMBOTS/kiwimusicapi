@@ -107,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    info!("Starting Kiwi Music API — Rust Media Engine (Stop Point 5)...");
+    info!("Starting Kiwi Music API â€” Rust Media Engine (Stop Point 5)...");
     info!(
         "Loaded Provider Configuration: order={:?}, match_threshold={:.2}",
         config.provider_order, config.match_threshold
