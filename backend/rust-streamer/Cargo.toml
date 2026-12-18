@@ -22,3 +22,4 @@ native-tls = "0.2.18"
 axum = "0.8.9"
 futures-util = "0.3.34"
 tower = { version = "0.5.3", features = ["util"] }
+mongodb = { version = "~3.10.2", default-features = false, features = ["rustls-tls", "dns-resolver", "compat-3-0-0"] }

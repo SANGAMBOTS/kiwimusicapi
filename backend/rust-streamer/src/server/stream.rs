@@ -64,7 +64,8 @@ pub async fn health_handler() -> impl IntoResponse {
     Json(json!({
         "status": "healthy",
         "service": "kiwi-rust-streamer",
-        "version": "0.1.0"
+        "stream_auth": "bot-db",
+        "version": env!("CARGO_PKG_VERSION")
     }))
 }
 
@@ -89,89 +90,14 @@ async fn resolve_stream_target(
         }
     }
 
-    // 2. Primary Direct Provider: JioSaavn
-    info!(
-        "Stream: Attempting primary direct stream via JioSaavn for '{}'...",
-        clean_track_id
-    );
-    match state
-        .provider_manager
-        .jiosaavn()
-        .get_track(clean_track_id)
-        .await
-    {
-        Ok(Some(meta)) => {
-            if let Ok(safe_url) = validate_url_ssrf(&meta.source_url) {
-                info!(
-                    "Stream: Resolved direct JioSaavn URL for '{}'",
-                    clean_track_id
-                );
-                return Ok(CachedStreamUrl {
-                    url: safe_url.as_str().to_string(),
-                    audio_format: meta.audio_format,
-                    created_at: std::time::Instant::now(),
-                });
-            } else {
-                warn!(
-                    "Stream: JioSaavn source URL rejected by SSRF guard for '{}'",
-                    clean_track_id
-                );
-            }
-        }
-        Ok(None) => {
-            info!(
-                "Stream: Track '{}' not found on JioSaavn. Falling back to yt-dlp.",
-                clean_track_id
-            );
-        }
-        Err(e) => {
-            warn!(
-                "Stream: JioSaavn resolution error for '{}': {}. Falling back to yt-dlp.",
-                clean_track_id, e
-            );
-        }
-    }
-
-    // 3. Secondary Direct Provider: Managed yt-dlp
-    info!(
-        "Stream: Attempting secondary direct stream via yt-dlp for '{}'...",
-        clean_track_id
-    );
-    match state
-        .provider_manager
-        .ytdlp()
-        .extract_info(clean_track_id)
-        .await
-    {
-        Ok(Some(meta)) => {
-            if let Ok(safe_url) = validate_url_ssrf(&meta.source_url) {
-                info!(
-                    "Stream: Resolved direct yt-dlp URL for '{}'",
-                    clean_track_id
-                );
-                return Ok(CachedStreamUrl {
-                    url: safe_url.as_str().to_string(),
-                    audio_format: meta.audio_format,
-                    created_at: std::time::Instant::now(),
-                });
-            } else {
-                warn!(
-                    "Stream: yt-dlp source URL rejected by SSRF guard for '{}'",
-                    clean_track_id
-                );
-            }
-        }
-        Ok(None) => {
-            info!(
-                "Stream: Track '{}' not resolved by yt-dlp. Falling back to Yukysbox.",
-                clean_track_id
-            );
-        }
-        Err(e) => {
-            warn!(
-                "Stream: yt-dlp resolution error for '{}': {}. Falling back to acquisition coordinator.",
-                clean_track_id, e
-            );
+    // Use the same provider ordering and parallel race as acquisition.
+    if let Ok(meta) = state.provider_manager.resolve(clean_track_id).await {
+        if let Ok(url) = validate_url_ssrf(&meta.source_url) {
+            return Ok(CachedStreamUrl {
+                url: url.to_string(),
+                audio_format: meta.audio_format,
+                created_at: std::time::Instant::now(),
+            });
         }
     }
 
@@ -220,8 +146,8 @@ pub async fn stream_handler(
 
     // 0. High-speed In-Memory Stream Cache Check (< 1ms TTFB for subsequent Range requests / seeking)
     {
-        let cache_read = state.stream_cache.read().await;
-        if let Some(entry) = cache_read.get(clean_track_id) {
+        let cached = state.stream_cache.read().await.get(clean_track_id).cloned();
+        if let Some(entry) = cached {
             if entry.created_at.elapsed() < Duration::from_secs(7200) {
                 if let Ok(safe_url) = validate_url_ssrf(&entry.url) {
                     match proxy_upstream_stream(
@@ -244,8 +170,10 @@ pub async fn stream_handler(
                                 "Stream: Cached in-memory URL stream failed ({}). Evicting dead entry.",
                                 e
                             );
-                            drop(cache_read);
-                            state.stream_cache.write().await.remove(clean_track_id);
+                            let mut cache = state.stream_cache.write().await;
+                            if cache.get(clean_track_id).is_some_and(|c| c.created_at == entry.created_at) {
+                                cache.remove(clean_track_id);
+                            }
                         }
                     }
                 }
@@ -399,7 +327,7 @@ async fn proxy_upstream_stream(
     let upstream_resp = req
         .send()
         .await
-        .map_err(|e| format!("Upstream connection error: {}", e))?;
+        .map_err(|e| format!("Upstream connection error: {}", e.without_url()))?;
 
     let upstream_status = upstream_resp.status();
 
@@ -426,6 +354,12 @@ async fn proxy_upstream_stream(
             "m4a" | "mp4" => "audio/mp4".to_string(),
             _ => "audio/mpeg".to_string(),
         });
+
+    let kind = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if upstream_status.is_success() && !(kind.starts_with("audio/") || kind.starts_with("video/")
+        || kind == "application/octet-stream" || kind == "application/ogg") {
+        return Err("Upstream returned non-media content".into());
+    }
 
     let content_length = upstream_resp
         .headers()

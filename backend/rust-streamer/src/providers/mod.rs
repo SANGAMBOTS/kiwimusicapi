@@ -36,7 +36,7 @@ pub async fn probe_media_url(client: &Client, provider: &str, media_url: &str) -
     {
         Ok(r) => r,
         Err(e) => {
-            debug!("{} media probe request error: {}", provider, e);
+            debug!("{} media probe request error: {}", provider, e.without_url());
             return false;
         }
     };
@@ -63,7 +63,7 @@ pub async fn probe_media_url(client: &Client, provider: &str, media_url: &str) -
     match resp.chunk().await {
         Ok(Some(chunk)) if !chunk.is_empty() => {
             let trimmed = chunk.iter().copied().skip_while(|b| b.is_ascii_whitespace()).take(16).collect::<Vec<u8>>();
-            if trimmed.starts_with(b"<html") || trimmed.starts_with(b"<!DOCTYPE") || trimmed.starts_with(b"{") {
+            if matches!(trimmed.first(), None | Some(b'<' | b'{' | b'[')) {
                 debug!("{} media probe rejected HTML/JSON payload bytes", provider);
                 return false;
             }
@@ -178,6 +178,10 @@ impl ProviderManager {
             set.spawn(async move {
                 let track = youtube.get_track(&tid).await.ok().flatten()?;
                 if track.source_url.is_empty() || sec.validate_url(&track.source_url).is_err() {
+                    return None;
+                }
+                let probe = Client::new();
+                if !probe_media_url(&probe, "youtube", &track.source_url).await {
                     return None;
                 }
                 Some(track)

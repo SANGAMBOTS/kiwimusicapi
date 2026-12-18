@@ -452,13 +452,16 @@ impl JioSaavnProvider {
             }
         }
 
-        // 1. Direct JioSaavn ID (e.g. kiwi_saavn_12345 or numeric 12345)
-        let numeric_id = clean_id.strip_prefix("kiwi_saavn_").unwrap_or(clean_id);
+        // Search returns prefixed IDs that can contain letters, dashes or underscores.
+        let song_id = clean_id.strip_prefix("kiwi_saavn_").unwrap_or(clean_id);
 
-        if numeric_id.chars().all(|c| c.is_ascii_digit()) && !numeric_id.is_empty() {
+        let prefixed = clean_id.starts_with("kiwi_saavn_");
+        if !song_id.is_empty() && song_id.len() <= 64 && song_id.bytes().all(|b| {
+            b.is_ascii_digit() || (prefixed && (b.is_ascii_alphabetic() || matches!(b, b'-' | b'_')))
+        }) {
             let params = [
                 ("__call", "song.getDetails"),
-                ("pids", numeric_id),
+                ("pids", song_id),
                 ("_format", "json"),
             ];
 
@@ -476,11 +479,11 @@ impl JioSaavnProvider {
             if resp.status().is_success() {
                 if let Ok(data) = resp.json::<Value>().await {
                     if let Some(item) = data
-                        .get(numeric_id)
+                        .get(song_id)
                         .or_else(|| data.get("songs").and_then(|s| s.get(0)))
                     {
                         if let Some(mut track) = Self::normalize_item(item) {
-                            track.track_id = format!("kiwi_saavn_{}", numeric_id);
+                            track.track_id = format!("kiwi_saavn_{}", song_id);
                             {
                                 let mut write = self.track_cache.write().await;
                                 write.insert(clean_id.to_string(), track.clone());

@@ -229,6 +229,13 @@ fn parse_y2j_config(html: &str) -> Option<Y2JarPageConfig> {
     let mau = decode_base_url(val.get("mau").and_then(|v| v.as_str()), FALLBACK_MAU);
     let cau = decode_base_url(val.get("cau").and_then(|v| v.as_str()), FALLBACK_CAU);
 
+    for base in [&mau, &cau] {
+        let url = url::Url::parse(base).ok()?;
+        let host = url.host_str()?;
+        if url.scheme() != "https" || !(host == "y2jar.cc" || host.ends_with(".y2jar.cc")) {
+            return None;
+        }
+    }
     Some(Y2JarPageConfig { tk, mau, cau })
 }
 
@@ -248,4 +255,16 @@ fn decode_base_url(raw: Option<&str>, fallback: &str) -> String {
         }
     }
     fallback.to_string()
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    #[test]
+    fn parses_config_and_restricts_token_destinations() {
+        let cfg = parse_y2j_config(r#"var y2j = {"tk":"abc","mau":"https://mapi.y2jar.cc"};"#).unwrap();
+        assert_eq!(cfg.tk, "abc");
+        assert_eq!(cfg.cau, FALLBACK_CAU);
+        assert!(parse_y2j_config(r#"var y2j = {"tk":"abc","mau":"https://y2jar.cc.example.org"};"#).is_none());
+    }
 }

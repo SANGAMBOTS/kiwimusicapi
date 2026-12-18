@@ -112,6 +112,9 @@ impl YtUltraProvider {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "m4a".to_string());
 
+            if !probe_media_url(&self.probe_client, "ytultra", media_url).await {
+                continue;
+            }
             selected = Some((media_url.to_string(), ext));
             break;
         }
@@ -120,11 +123,6 @@ impl YtUltraProvider {
             debug!("YTUltra found no valid audio candidate for '{}'", video_id);
             return Ok(None);
         };
-
-        // Validate HTTP 200/206, Content-Type, and first media chunk before winning race
-        if !probe_media_url(&self.probe_client, "ytultra", &media_url).await {
-            return Ok(None);
-        }
 
         let title = body
             .get("data")
@@ -192,4 +190,15 @@ fn is_audio_candidate(item: &Value) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    #[test]
+    fn selects_audio_and_excludes_video_only() {
+        assert!(is_audio_candidate(&json!({"mime":"audio/mp4"})));
+        assert!(is_audio_candidate(&json!({"url":"https://example.org/?mime%3Daudio"})));
+        assert!(!is_audio_candidate(&json!({"audio":false,"mime":"video/mp4"})));
+    }
 }

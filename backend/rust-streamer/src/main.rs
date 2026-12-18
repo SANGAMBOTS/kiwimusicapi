@@ -107,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    info!("Starting Kiwi Music API â€” Rust Media Engine (Stop Point 5)...");
+    info!("Starting Kiwi Music API — Rust Media Engine (Stop Point 5)...");
     info!(
         "Loaded Provider Configuration: order={:?}, match_threshold={:.2}",
         config.provider_order, config.match_threshold
@@ -146,7 +146,7 @@ mod tests {
     async fn test_provider_manager_initialization() {
         let config = ProviderConfig::default();
         let _manager = ProviderManager::new(&config);
-        assert_eq!(config.provider_order, vec!["jiosaavn", "ytdlp"]);
+        assert_eq!(config.provider_order, vec!["jiosaavn", "race", "ytdlp"]);
     }
 
     #[tokio::test]
@@ -208,11 +208,12 @@ mod tests {
         let state = AppState::new(manager, storage, coordinator);
         let app = build_router(state);
 
-        // Request without X-Internal-Secret
+        // A machine credential must never authorize public playback.
         let response = app
             .oneshot(
                 Request::builder()
                     .uri("/stream/fake_track_123")
+                    .header("X-Internal-Secret", "test_secret_123")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -241,15 +242,16 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/stream/non_existent_track_for_auth_check")
+                    .method("POST")
+                    .uri("/internal/acquire")
+                    .header("Content-Type", "application/json")
                     .header("X-Internal-Secret", "test_secret_123")
-                    .body(Body::empty())
+                    .body(Body::from("{}"))
                     .unwrap(),
             )
             .await
             .unwrap();
 
-        // Passed auth! (Gets 404 because track doesn't exist, not 403 Forbidden)
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
