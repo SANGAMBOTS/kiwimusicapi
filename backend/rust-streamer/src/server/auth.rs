@@ -82,6 +82,25 @@ async fn bot_keys() -> Result<Collection<Document>, ()> {
     Ok(client.database(&name).collection("api_keys"))
 }
 
+// Establish DNS, TLS and MongoDB authentication before the first search.
+// No user key or authorization result is cached. Retry normally on requests.
+pub async fn warm_bot_connection() {
+    if bot_config_status() != "configured" {
+        return;
+    }
+    let warm = async {
+        let keys = KEYS.get_or_try_init(bot_keys).await?;
+        keys.find_one(doc! { "_id": { "$in": [] } })
+            .projection(doc! { "_id": 1 })
+            .await
+            .map_err(|_| ())?;
+        Ok::<(), ()>(())
+    };
+    if !matches!(timeout(Duration::from_secs(4), warm).await, Ok(Ok(()))) {
+        tracing::warn!("Bot database warmup unavailable, will retry on request");
+    }
+}
+
 fn key_format(key: &str) -> bool {
     key.len() == 53 && key.starts_with("kiwi_") && key[5..].bytes().all(|b| b.is_ascii_hexdigit())
 }

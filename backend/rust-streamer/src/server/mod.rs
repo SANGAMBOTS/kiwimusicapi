@@ -40,6 +40,7 @@ pub async fn start_server(
     state: AppState,
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    auth::warm_bot_connection().await;
     let router = build_router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     info!("Starting Kiwi Rust Streaming Engine on http://{}", addr);
