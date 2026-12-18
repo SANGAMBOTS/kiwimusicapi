@@ -42,7 +42,7 @@ pub struct JioSaavnProvider {
     match_threshold: f64,
     oembed_cache: Arc<RwLock<HashMap<String, String>>>,
     track_cache: Arc<RwLock<HashMap<String, TrackMetadata>>>,
-    search_cache: Arc<RwLock<HashMap<String, Vec<TrackMetadata>>>>,
+    search_cache: moka::future::Cache<String, Vec<TrackMetadata>>,
 }
 
 impl JioSaavnProvider {
@@ -72,7 +72,10 @@ impl JioSaavnProvider {
             match_threshold,
             oembed_cache: Arc::new(RwLock::new(HashMap::new())),
             track_cache: Arc::new(RwLock::new(HashMap::new())),
-            search_cache: Arc::new(RwLock::new(HashMap::new())),
+            search_cache: moka::future::Cache::builder()
+                .max_capacity(1024)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
         }
     }
 
@@ -337,45 +340,21 @@ impl JioSaavnProvider {
         }
 
         let cache_key = format!("{}:{}", clean_query.to_lowercase(), limit);
-        {
-            let read = self.search_cache.read().await;
-            if let Some(cached) = read.get(&cache_key) {
-                return Ok(cached.clone());
-            }
+        if let Some(cached) = self.search_cache.get(&cache_key).await {
+            return Ok(cached);
         }
 
-        // 1. Try Sumanjay API base URL if configured
-        if let Some(ref base) = self.base_url {
-            let url = format!(
-                "{}/result/?query={}",
-                base.trim_end_matches('/'),
-                clean_query
-            );
-            if let Ok(resp) = self.client.get(&url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        if let Some(arr) = val.as_array() {
-                            let results: Vec<TrackMetadata> = arr
-                                .iter()
-                                .take(limit)
-                                .filter_map(Self::normalize_item)
-                                .collect();
-                            if !results.is_empty() {
-                                let mut write = self.search_cache.write().await;
-                                write.insert(cache_key, results.clone());
-                                return Ok(results);
-                            }
-                        } else if let Some(arr) = val.get("results").and_then(|r| r.as_array()) {
-                            let results: Vec<TrackMetadata> = arr
-                                .iter()
-                                .take(limit)
-                                .filter_map(Self::normalize_item)
-                                .collect();
-                            if !results.is_empty() {
-                                let mut write = self.search_cache.write().await;
-                                write.insert(cache_key, results.clone());
-                                return Ok(results);
-                            }
+        if let Some(base) = &self.base_url {
+            let url = format!("{}/result/", base.trim_end_matches('/'));
+            let request = self.client.get(url).query(&[("query", clean_query)])
+                .timeout(Duration::from_millis(500));
+            if let Ok(resp) = request.send().await.and_then(|r| r.error_for_status()) {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(arr) = val.as_array().or_else(|| val.get("results")?.as_array()) {
+                        let results: Vec<_> = arr.iter().filter_map(Self::normalize_item).take(limit).collect();
+                        if !results.is_empty() {
+                            self.search_cache.insert(cache_key, results.clone()).await;
+                            return Ok(results);
                         }
                     }
                 }
@@ -430,8 +409,7 @@ impl JioSaavnProvider {
             .unwrap_or_default();
 
         if !results.is_empty() {
-            let mut write = self.search_cache.write().await;
-            write.insert(cache_key, results.clone());
+            self.search_cache.insert(cache_key, results.clone()).await;
         }
 
         Ok(results)

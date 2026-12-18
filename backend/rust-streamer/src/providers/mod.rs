@@ -86,6 +86,7 @@ pub struct ProviderManager {
     ytdlp: Arc<YtDlpProvider>,
     security: Arc<SecurityValidator>,
     provider_order: Vec<String>,
+    searches: moka::future::Cache<(String, usize), Vec<TrackMetadata>>,
 }
 
 impl ProviderManager {
@@ -118,6 +119,10 @@ impl ProviderManager {
             ytdlp,
             security,
             provider_order: config.provider_order.clone(),
+            searches: moka::future::Cache::builder()
+                .max_capacity(1024)
+                .time_to_live(Duration::from_secs(180))
+                .build(),
         }
     }
 
@@ -139,13 +144,17 @@ impl ProviderManager {
         query: &str,
         limit: usize,
     ) -> Result<Vec<TrackMetadata>, ProviderError> {
-        let mut combined = self.jiosaavn.search(query, limit).await.unwrap_or_default();
-        if combined.len() < limit {
-            if let Ok(yt_results) = self.youtube.search(query, limit - combined.len()).await {
-                combined.extend(yt_results);
-            }
-        }
-        Ok(combined)
+        let normalized = query.split_whitespace().collect::<Vec<_>>().join(" ");
+        let key = (normalized.to_lowercase(), limit);
+        let tracks = self.searches.optionally_get_with(key, async {
+            let tracks = search_with_fallback(
+                self.jiosaavn.search(&normalized, limit),
+                self.youtube.search(&normalized, limit),
+                limit,
+            ).await;
+            (!tracks.is_empty()).then_some(tracks)
+        }).await;
+        Ok(tracks.unwrap_or_default())
     }
 
     /// Tier 3 parallel provider race: concurrently run YTUltra, Y2Jar, and YouTube InnerTube.
@@ -315,5 +324,70 @@ impl ProviderManager {
         }
 
         Err(ProviderError::AllProvidersFailed(errors))
+    }
+}
+
+// Give the primary provider a head start. Dropping a losing future cancels
+// the request, and a partial result never waits for a full provider timeout.
+async fn search_with_fallback<T>(
+    primary: impl std::future::Future<Output = Result<Vec<T>, ProviderError>>,
+    fallback: impl std::future::Future<Output = Result<Vec<T>, ProviderError>>,
+    limit: usize,
+) -> Vec<T> {
+    use tokio::time::{timeout_at, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    tokio::pin!(primary, fallback);
+    let (mut results, primary_first) = tokio::select! {
+        biased;
+        res = &mut primary => (res.unwrap_or_default(), true),
+        res = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            (&mut fallback).await
+        } => (res.unwrap_or_default(), false),
+        _ = tokio::time::sleep_until(deadline) => return Vec::new(),
+    };
+    if results.len() < limit {
+        let until = if results.is_empty() {
+            deadline
+        } else {
+            deadline.min(Instant::now() + Duration::from_millis(450))
+        };
+        let other = if primary_first {
+            timeout_at(until, fallback).await
+        } else {
+            timeout_at(until, primary).await
+        };
+        if let Ok(Ok(mut extra)) = other {
+            if !primary_first {
+                std::mem::swap(&mut results, &mut extra);
+            }
+            results.extend(extra);
+        }
+    }
+    results.truncate(limit);
+    results
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    #[tokio::test]
+    async fn full_primary_skips_fallback() {
+        let hits = search_with_fallback(async { Ok(vec![1]) }, async { panic!("unnecessary fallback") }, 1).await;
+        assert_eq!(hits, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn fills_missing_results_in_order() {
+        let hits = search_with_fallback(async { Ok(vec![1]) }, async { Ok(vec![2,3]) }, 2).await;
+        assert_eq!(hits, vec![1,2]);
+    }
+
+    #[tokio::test]
+    async fn stalled_primary_does_not_block_fallback() {
+        let hits = tokio::time::timeout(Duration::from_secs(2),
+            search_with_fallback(std::future::pending(), async { Ok(vec![2]) }, 1)
+        ).await.unwrap();
+        assert_eq!(hits, vec![2]);
     }
 }
